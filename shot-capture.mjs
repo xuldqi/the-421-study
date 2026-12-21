@@ -26,7 +26,7 @@ const server = spawn('node', ['serve.ts'], { cwd: here, stdio: 'ignore' });
 const chrome = spawn(chromeBin, [
   '--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars',
   '--user-data-dir=/tmp/escape-room-chrome-profile',
-  `--remote-debugging-port=${PORT}`, '--window-size=1440,900', 'about:blank',
+  `--remote-debugging-port=${PORT}`, '--window-size=1280,800', 'about:blank',
 ], { stdio: 'ignore' });
 
 async function pageSocketUrl() {
@@ -84,7 +84,7 @@ try {
   mkdirSync(join(here, 'screenshots'), { recursive: true });
   await cdp('Page.enable');
   await cdp('Emulation.setDeviceMetricsOverride', {
-    width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
+    width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
   });
   await cdp('Page.navigate', { url: 'http://localhost:8323/' });
   await sleep(1200);
