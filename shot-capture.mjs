@@ -1,139 +1,134 @@
-// Screenshot capture + smoke test via headless Chrome DevTools Protocol.
-// Drives the real UI (clicks the room, types on the keypads, turns the dials)
-// and captures four real renders into screenshots/. No dependencies.
-// Usage: node shot-capture.mjs [chrome-binary]
+// Capture the four entry screenshots by actually playing the game.
+//
+//   node shot-capture.mjs [chrome-binary]
+//
+// It starts the local server, opens the game in headless Chrome over the
+// DevTools Protocol (Node 22's built-in WebSocket, no dependencies), clicks
+// the real hotspots / keypad keys / dial buttons a player would click, and
+// saves a JPEG after each beat of the clue chain:
+//   1-room.jpg       the study as you wake up in it
+//   2-drawer.jpg     drawer open, brass key in the bag
+//   3-safe-dial.jpg  safe dials turned to 7-3-9, ready to open
+//   4-escaped.jpg    the win screen after walking out
+// Every frame is a real render of game/index.html; nothing is composited.
+
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync, statSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
-const root = fileURLToPath(new URL('.', import.meta.url));
-const chromeBin = process.argv[2] ?? '/opt/meta-chromium/chrome';
-const PORT = 9337;
-const pageUrl = pathToFileURL(join(root, 'game', 'index.html')).href;
+const here = fileURLToPath(new URL('.', import.meta.url));
+const chromeBin = process.argv[2] || 'google-chrome';
+const PORT = 9333;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const server = spawn('node', ['serve.ts'], { cwd: here, stdio: 'ignore' });
 const chrome = spawn(chromeBin, [
-  '--headless=new', '--no-sandbox', '--disable-gpu', '--hide-scrollbars',
-  `--remote-debugging-port=${PORT}`,
-  '--user-data-dir=/tmp/escape-room-chrome',
-  '--window-size=1440,940',
-  'about:blank',
+  '--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars',
+  '--user-data-dir=/tmp/escape-room-chrome-profile',
+  `--remote-debugging-port=${PORT}`, '--window-size=1440,900', 'about:blank',
 ], { stdio: 'ignore' });
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-async function waitJson(path) {
+async function pageSocketUrl() {
   for (let i = 0; i < 60; i++) {
     try {
-      const res = await fetch(`http://127.0.0.1:${PORT}${path}`);
-      if (res.ok) return await res.json();
-    } catch {}
+      const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
+      const page = list.find((t) => t.type === 'page');
+      if (page) return page.webSocketDebuggerUrl;
+    } catch { /* chrome not up yet */ }
     await sleep(250);
   }
-  throw new Error('chrome debugging port never came up');
+  throw new Error('headless Chrome never came up');
 }
 
-const targets = await waitJson('/json');
-const wsUrl = targets.find(t => t.type === 'page').webSocketDebuggerUrl;
-const ws = new WebSocket(wsUrl);
-await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-
+const ws = new WebSocket(await pageSocketUrl());
+await new Promise((r) => ws.addEventListener('open', r, { once: true }));
 let nextId = 1;
-const pending = new Map();
-const consoleErrors = [];
-ws.onmessage = ev => {
+const waiting = new Map();
+ws.addEventListener('message', (ev) => {
   const msg = JSON.parse(ev.data);
-  if (msg.id && pending.has(msg.id)) {
-    const { res, rej } = pending.get(msg.id);
-    pending.delete(msg.id);
-    msg.error ? rej(new Error(JSON.stringify(msg.error))) : res(msg.result);
-  } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
-    consoleErrors.push(msg.params.args.map(a => a.value ?? a.description ?? '').join(' '));
-  } else if (msg.method === 'Runtime.exceptionThrown') {
-    consoleErrors.push('exception: ' + (msg.params.exceptionDetails?.text ?? ''));
+  if (msg.id && waiting.has(msg.id)) {
+    waiting.get(msg.id)(msg);
+    waiting.delete(msg.id);
   }
-};
-const send = (method, params = {}) => new Promise((res, rej) => {
-  const id = nextId++;
-  pending.set(id, { res, rej });
-  ws.send(JSON.stringify({ id, method, params }));
 });
-async function evaluate(expression) {
-  const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
-  if (r.exceptionDetails) throw new Error('evaluate failed: ' + JSON.stringify(r.exceptionDetails));
-  return r.result.value;
+function cdp(method, params = {}) {
+  const id = nextId++;
+  ws.send(JSON.stringify({ id, method, params }));
+  return new Promise((resolve) => waiting.set(id, resolve));
 }
+async function evaluate(expression) {
+  const msg = await cdp('Runtime.evaluate', {
+    expression, awaitPromise: true, returnByValue: true,
+  });
+  if (msg.result?.exceptionDetails) {
+    throw new Error('page error: ' + JSON.stringify(msg.result.exceptionDetails).slice(0, 400));
+  }
+  return msg.result?.result?.value;
+}
+const click = (selector) =>
+  evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
 async function shot(name) {
-  const { data } = await send('Page.captureScreenshot', { format: 'jpeg', quality: 84 });
-  const file = join(root, 'screenshots', name);
-  writeFileSync(file, Buffer.from(data, 'base64'));
-  console.log(name, statSync(file).size, 'bytes');
+  await sleep(650); // let CSS transitions settle before the frame
+  const msg = await cdp('Page.captureScreenshot', { format: 'jpeg', quality: 82 });
+  const file = join(here, 'screenshots', name);
+  writeFileSync(file, Buffer.from(msg.result.data, 'base64'));
+  console.log('wrote', file);
+}
+async function typeCode(code) {
+  for (const digit of code) await click(`#padKeys button[data-key="${digit}"]`);
+  await click('#padKeys button[data-key="确认"]');
 }
 
 try {
-  await send('Page.enable');
-  await send('Runtime.enable');
-  await send('Emulation.setDeviceMetricsOverride', {
-    width: 1440, height: 940, deviceScaleFactor: 1, mobile: false,
+  mkdirSync(join(here, 'screenshots'), { recursive: true });
+  await cdp('Page.enable');
+  await cdp('Emulation.setDeviceMetricsOverride', {
+    width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
   });
-  await send('Page.navigate', { url: pageUrl });
-  await sleep(900);
-  mkdirSync(join(root, 'screenshots'), { recursive: true });
+  await cdp('Page.navigate', { url: 'http://localhost:8323/' });
+  await sleep(1200);
 
-  // 1. The room as you wake up in it: three locks, clues in plain sight.
+  // Beat 1: the room as it greets you, clock stopped at 4:21.
   await shot('1-room.jpg');
 
-  // 2. Drawer keypad: type 0421 from the clock/calendar clue, drawer opens,
-  //    brass key lands in the inventory bar.
-  await evaluate(`document.querySelector('#desk').click()`);
-  await sleep(250);
-  for (const k of ['0', '4', '2', '1', 'ok']) {
-    await evaluate(`document.querySelector('[data-key="${k}"]').click()`);
-    await sleep(140);
+  // Beat 2: focus the desk and key in the clock/calendar code.
+  await click('[data-focus="desk"]');
+  await sleep(300);
+  await typeCode('0421');
+  await sleep(500);
+  const afterDrawer = await evaluate('window.__escape.state()');
+  if (!afterDrawer.drawerOpen || !afterDrawer.bag.brass) {
+    throw new Error('drawer beat failed: ' + JSON.stringify(afterDrawer));
   }
-  await sleep(750);
-  console.log('after drawer:', await evaluate(
-    `JSON.stringify({drawer:__escapeRoom.state.drawerOpen, bag:__escapeRoom.state.bag})`));
   await shot('2-drawer.jpg');
 
-  // 3. Safe: brass key first, then the moon/star/sun dials turned to 7-3-9.
-  await evaluate(`document.querySelector('#safe').click()`);
-  await sleep(250);
-  await evaluate(`document.querySelector('#useBrass').click()`);
+  // Beat 3: brass key in the safe lock, dials turned moon-star-sun.
+  await click('[data-focus="safe"]');
   await sleep(300);
-  for (const [dial, times] of [[0, 7], [1, 3], [2, 9]]) {
-    for (let i = 0; i < times; i++) {
-      await evaluate(
-        `document.querySelector('[data-dial="${dial}"][data-dir="1"]').click()`);
-      await sleep(90);
-    }
-  }
-  await sleep(350);
-  console.log('dials:', await evaluate(`__escapeRoom.state.dials.join('')`));
+  await click('#actBtn');
+  await sleep(300);
+  for (let i = 0; i < 7; i++) await click('#dials button[data-dial="0"][data-dir="1"]');
+  for (let i = 0; i < 3; i++) await click('#dials button[data-dial="1"][data-dir="1"]');
+  for (let i = 0; i < 9; i++) await click('#dials button[data-dial="2"][data-dir="1"]');
+  await sleep(300);
   await shot('3-safe-dial.jpg');
 
-  // 4. Open the safe, read the note, type the book-count code on the door
-  //    keypad, turn the door key: victory.
-  await evaluate(`document.querySelector('#trySafe').click()`);
-  await sleep(800);
-  await evaluate(`document.querySelector('#door').click()`);
-  await sleep(250);
-  for (const k of ['3', '1', '4', '2', 'ok']) {
-    await evaluate(`document.querySelector('[data-key="${k}"]').click()`);
-    await sleep(140);
-  }
-  await sleep(350);
-  await evaluate(`document.querySelector('#useDoorKey').click()`);
-  await sleep(1200);
-  console.log('escaped:', await evaluate(`__escapeRoom.state.escaped`));
+  // Beat 4: open the safe, count the books at the door, walk out.
+  await click('#actBtn');
+  await sleep(900);
+  await click('[data-focus="door"]');
+  await sleep(300);
+  await typeCode('3142');
+  await sleep(400);
+  await click('#actBtn');
+  await sleep(1400);
+  const end = await evaluate('window.__escape.state()');
+  if (!end.escaped) throw new Error('escape beat failed: ' + JSON.stringify(end));
   await shot('4-escaped.jpg');
-
-  // Self-test page: the real puzzle logic end to end.
-  await send('Page.navigate', { url: pageUrl + '?selftest=1' });
-  await sleep(700);
-  console.log(await evaluate(`document.querySelector('#selftest').textContent`));
-  console.log('title:', await evaluate(`document.title`));
-  console.log('console errors:', consoleErrors.length ? consoleErrors : 'none');
+  console.log('all four screenshots captured, final state:', JSON.stringify(end));
 } finally {
   ws.close();
-  chrome.kill('SIGKILL');
+  chrome.kill();
+  server.kill();
 }
